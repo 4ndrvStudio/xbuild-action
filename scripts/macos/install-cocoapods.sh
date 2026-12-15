@@ -133,6 +133,47 @@ end
 RUBY
 }
 
+# Xcode 27 rejects old iOS minimums even on resource bundles. Work on the
+# selected Podfile's generated projects after all post_install hooks have run.
+adjust_pods_deployment_targets() {
+  local pods_dir="$1" xcode_version
+  [[ -d "$pods_dir" ]] || return 0
+  xcode_version="$(xcodebuild -version)"
+  [[ "$xcode_version" =~ ^Xcode[[:space:]]+27([.[:space:]]|$) ]] || return 0
+
+  python3 - "$pods_dir" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+pods = Path(sys.argv[1])
+if pods.is_symlink():
+    raise SystemExit("Refusing to edit a symlinked Pods directory.")
+
+# CocoaPods writes one setting per line. Keep the original formatting and
+# leave inherited values, variables and targets above the minimum intact.
+setting = re.compile(
+    rb'(?m)^([ \t]*(?:IPHONEOS_DEPLOYMENT_TARGET|"IPHONEOS_DEPLOYMENT_TARGET(?:\[sdk=iphone[^"\]]*\])?")'
+    rb'[ \t]*=[ \t]*)("?)'
+    rb'([0-9]+)(?:\.[0-9]+)*\2(?=[ \t]*;)'
+)
+
+def raise_minimum(match):
+    if int(match[3]) >= 15:
+        return match[0]
+    return match[1] + match[2] + b"15.0" + match[2]
+
+for path in sorted(pods.glob("*.xcodeproj/project.pbxproj")):
+    if path.parent.is_symlink() or path.is_symlink():
+        raise SystemExit(f"Refusing to edit a symlinked Pods project: {path}")
+    original = path.read_bytes()
+    updated = setting.sub(raise_minimum, original)
+    if updated != original:
+        path.write_bytes(updated)
+        print(f"Xcode 27: raised iOS deployment targets below 15.0 in {path.parent.name}.")
+PY
+}
+
 index=0
 for podfile in "${podfiles[@]}"; do
   index=$((index + 1))
@@ -243,6 +284,7 @@ for podfile in "${podfiles[@]}"; do
     echo "::error title=CocoaPods failed::pod install failed in '$pod_dir'. Expand the CocoaPods step or open $pod_log for the complete error."
     exit "$pod_status"
   fi
+  adjust_pods_deployment_targets "$pod_dir/Pods" 2>&1 | tee -a "$pod_log"
 done
 
 workspace_count="$(find "$source_root" -type d -name '*.xcworkspace' \
